@@ -22,6 +22,7 @@
 #include <libxml/parser.h>
 #include <time.h>
 #include "libavutil/bprint.h"
+#include "libavutil/internal.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "libavutil/time.h"
@@ -33,6 +34,14 @@
 #include "url.h"
 
 #define INITIAL_BUFFER_SIZE 32768
+
+/* Future segment retry logic constants */
+#define MAX_FUTURE_RETRY_COUNT 3
+#define FUTURE_RETRY_BACKOFF_BASE 1000000  /* 1 second in microseconds */
+#define FUTURE_RETRY_MAX_BACKOFF 5000000   /* 5 seconds max backoff */
+
+/* Custom error codes for segment availability */
+#define AVERROR_SEGMENT_NOT_AVAILABLE FFERRTAG('S','N','A','V')
 
 struct fragment {
     int64_t url_offset;
@@ -118,6 +127,11 @@ struct representation {
     uint32_t init_sec_buf_read_offset;
     int64_t cur_timestamp;
     int is_restart_needed;
+    
+    /* Retry logic for future segments */
+    int future_retry_count;
+    int64_t last_failed_seq_no;
+    int64_t backoff_time;
 };
 
 typedef struct DASHContext {
@@ -154,6 +168,9 @@ typedef struct DASHContext {
     AVDictionary *avio_opts;
     int max_url_size;
     char *cenc_decryption_key;
+    
+    /* Future segment retry configuration */
+    int max_future_retries;
 
     /* Flags for init section*/
     int is_init_section_common_video;
@@ -466,6 +483,69 @@ static int open_url(AVFormatContext *s, AVIOContext **pb, const char *url,
         *is_http = av_strstart(proto_name, "http", NULL);
 
     return ret;
+}
+
+static int is_segment_not_available_error(int ret, AVIOContext *pb)
+{
+    int64_t http_code;
+    
+    if (ret >= 0)
+        return 0;
+        
+    /* Check if this is a HTTP 404 error */
+    if (pb && av_opt_get_int(pb, "http_code", AV_OPT_SEARCH_CHILDREN, &http_code) >= 0) {
+        if (http_code == 404) {
+            return 1;  /* Segment not available yet */
+        }
+    }
+    
+    return 0;  /* Other error, not a "not available" error */
+}
+
+static int should_retry_future_segment(struct representation *pls, int64_t seq_no)
+{
+    DASHContext *c = pls->parent->priv_data;
+    int64_t current_time = av_gettime();
+    int max_retries = c->max_future_retries;
+    
+    /* Reset retry count if we moved to a different segment */
+    if (pls->last_failed_seq_no != seq_no) {
+        pls->future_retry_count = 0;
+        pls->last_failed_seq_no = seq_no;
+        pls->backoff_time = 0;
+    }
+    
+    /* Check if we've exceeded max retries for this segment */
+    if (pls->future_retry_count >= max_retries) {
+        av_log(pls->parent, AV_LOG_WARNING, "Max retries reached for segment %"PRId64", giving up\n", seq_no);
+        return 0;
+    }
+    
+    /* Check if we need to wait due to backoff */
+    if (pls->backoff_time > current_time) {
+        return 0;  /* Still in backoff period */
+    }
+    
+    return 1;  /* OK to retry */
+}
+
+static void update_future_segment_retry(struct representation *pls)
+{
+    int64_t backoff_duration;
+    
+    pls->future_retry_count++;
+    
+    /* Calculate exponential backoff: base * 2^(retry_count-1) */
+    backoff_duration = FUTURE_RETRY_BACKOFF_BASE * (1LL << (pls->future_retry_count - 1));
+    if (backoff_duration > FUTURE_RETRY_MAX_BACKOFF) {
+        backoff_duration = FUTURE_RETRY_MAX_BACKOFF;
+    }
+    
+    pls->backoff_time = av_gettime() + backoff_duration;
+    
+    av_log(pls->parent, AV_LOG_DEBUG, "Segment %"PRId64" not available, retry %d/%d in %"PRId64"ms\n",
+           pls->last_failed_seq_no, pls->future_retry_count, 
+           ((DASHContext*)pls->parent->priv_data)->max_future_retries, backoff_duration / 1000);
 }
 
 static char *get_content_url(xmlNodePtr *baseurl_nodes,
@@ -879,6 +959,12 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
     rep = av_mallocz(sizeof(struct representation));
     if (!rep)
         return AVERROR(ENOMEM);
+    
+    /* Initialize retry logic fields */
+    rep->future_retry_count = 0;
+    rep->last_failed_seq_no = -1;
+    rep->backoff_time = 0;
+    
     if (c->adaptionset_lang) {
         rep->lang = av_strdup(c->adaptionset_lang);
         if (!rep->lang) {
@@ -1452,7 +1538,23 @@ static int64_t calc_max_seg_no(struct representation *pls, DASHContext *c)
             }
         }
     } else if (c->is_live && pls->fragment_duration) {
-        num = pls->first_seq_no + (((get_current_time_in_sec() - c->availability_start_time)) * pls->fragment_timescale)  / pls->fragment_duration;
+        /* Be conservative: subtract a safety buffer to avoid fetching segments too far in the future.
+         * This accounts for encoding delays, network propagation, and processing time. */
+        int64_t safety_buffer = 2 * pls->fragment_duration; /* 2 segment durations as safety buffer */
+        int64_t available_time = (get_current_time_in_sec() - c->availability_start_time) * pls->fragment_timescale;
+        
+        /* Also respect suggested_presentation_delay to stay further behind live edge */
+        if (c->suggested_presentation_delay > 0) {
+            available_time -= c->suggested_presentation_delay * pls->fragment_timescale;
+        }
+        
+        if (available_time > safety_buffer) {
+            available_time -= safety_buffer;
+        } else {
+            available_time = 0;
+        }
+        
+        num = pls->first_seq_no + available_time / pls->fragment_duration;
     } else if (pls->fragment_duration) {
         num = pls->first_seq_no + av_rescale_rnd(1, c->media_presentation_duration * pls->fragment_timescale, pls->fragment_duration, AV_ROUND_UP);
     }
@@ -1632,6 +1734,11 @@ static struct fragment *get_current_fragment(struct representation *pls)
             pls->cur_seq_no = calc_cur_seg_no(pls->parent, pls);
         } else if (pls->cur_seq_no > max_seq_no) {
             av_log(pls->parent, AV_LOG_VERBOSE, "new fragment: min[%"PRId64"] max[%"PRId64"]\n", min_seq_no, max_seq_no);
+            
+            /* Check if we should retry this future segment */
+            if (!should_retry_future_segment(pls, pls->cur_seq_no)) {
+                return NULL;  /* In backoff period or max retries reached */
+            }
         }
         seg = av_mallocz(sizeof(struct fragment));
         if (!seg) {
@@ -1713,6 +1820,12 @@ static int open_input(DASHContext *c, struct representation *pls, struct fragmen
     av_log(pls->parent, AV_LOG_VERBOSE, "DASH request for url '%s', offset %"PRId64"\n",
            url, seg->url_offset);
     ret = open_url(pls->parent, &pls->input, url, &c->avio_opts, opts, NULL);
+    
+    /* Check if this is a "segment not available" error (HTTP 404) */
+    if (ret < 0 && is_segment_not_available_error(ret, pls->input)) {
+        av_log(pls->parent, AV_LOG_DEBUG, "Segment not available yet: %s\n", url);
+        ret = AVERROR_SEGMENT_NOT_AVAILABLE;
+    }
 
 cleanup:
     av_free(url);
@@ -1804,6 +1917,14 @@ restart:
                 ret = AVERROR_EXIT;
                 goto end;
             }
+            
+            if (ret == AVERROR_SEGMENT_NOT_AVAILABLE) {
+                /* Segment not available yet, update retry logic and return EOF to wait */
+                update_future_segment_retry(v);
+                ret = AVERROR_EOF;
+                goto end;
+            }
+            
             av_log(v->parent, AV_LOG_WARNING, "Failed to open fragment of playlist\n");
             v->cur_seq_no++;
             goto restart;
@@ -2355,6 +2476,7 @@ static const AVOption dash_options[] = {
         {.str = "aac,m4a,m4s,m4v,mov,mp4,webm,ts"},
         INT_MIN, INT_MAX, FLAGS},
     { "cenc_decryption_key", "Media decryption key (hex)", OFFSET(cenc_decryption_key), AV_OPT_TYPE_STRING, {.str = NULL}, INT_MIN, INT_MAX, .flags = FLAGS },
+    { "max_future_retries", "Maximum number of retries for future segments", OFFSET(max_future_retries), AV_OPT_TYPE_INT, {.i64 = MAX_FUTURE_RETRY_COUNT}, 0, 10, .flags = FLAGS },
     {NULL}
 };
 
